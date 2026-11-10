@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.py[cod]
+midi_analyzer.log
+.DS_Store
+Archive.zip
