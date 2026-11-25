@@ -69,10 +69,15 @@ Your current Python 3.9.6 is suitable for this project.
    a single objectively correct answer.
 10. In the suggestion table, use **Play chord** to turn accompaniment on or
     off for each measure, and **Pattern** to choose a sustained chord, a
-    half-measure, a short opening hit, or two evenly spaced hits. Melody notes
-    continue independently; chords are not added on every melody note. Leave
+    half-measure, a short opening hit, or two evenly spaced hits. These
+    patterns follow musical beat positions and the MIDI tempo, including tempo
+    changes within a measure. Melody notes continue independently; chords are
+    not added on every melody note. Leave
     **Add selected chords** checked, then click **Play melody** to hear the
-    selected placement. Uncheck it for melody alone. Playback preparation runs
+    selected placement. Use **Playback tempo** to scale the source tempo map
+    for both melody and chords while preserving its tempo changes. Turn on
+    **Metronome click** to hear quarter-note beats. Uncheck **Add selected
+    chords** for melody alone. Playback preparation runs
     in the background after analysis and whenever you change chord choices.
     Wait for **Play melody** to become enabled, then click it; playback starts
     from the prepared audio without rendering on the click. Click **Stop** to
@@ -81,11 +86,15 @@ Your current Python 3.9.6 is suitable for this project.
     the melody and enabled, selected chords. It also lists other plausible
     interpretations; changing a chord, its rhythm, or whether it plays updates
     that estimate.
-11. Choose **Melody + selected chords** or **Selected chords only**, then click
-    **Save MIDI...** to write a `.mid` file you can open in a DAW. The export
-    follows the selected chord in each measure, its play toggle, and its rhythm
-    pattern. The melody-plus-chords export keeps the source melody tracks; the
-    chords-only export keeps timing information such as tempo and time signature.
+11. Choose a format from **Export as** and click **Save...**. The MIDI options
+    write either the melody with selected chords or chords only. The **MIDI +
+    WAV** options create both files with the same melody/chord choice. The WAV
+    contains the app's piano-like audio and imports as sound in any DAW; the
+    MIDI stays editable but needs an instrument assigned in the DAW. Both use
+    the selected tempo and include the metronome if **Metronome click** is on.
+    Choose **Music sheet — melody + selected chords (MusicXML)** for a score
+    file that can be opened in notation software such as MuseScore. All exports
+    follow each measure's selected chord, play toggle, and rhythm pattern.
 12. The status line shows the current analysis or playback step. If analysis
     or playback fails, the app displays the error and saves diagnostic details
     to `midi_analyzer.log` in this project folder.
@@ -129,7 +138,11 @@ python -m unittest
   depending on a MIDI soundfont or system MIDI synthesizer. Audio uses the
   current macOS default output, so select AirPods or another connected device
   in **System Settings → Sound → Output**. Playback progress follows the audio
-  player's clock.
+  player's clock. Accompaniment hits use the source MIDI tempo map, so tempo
+  changes keep the chords aligned to the melody's beats.
+- MIDI exports contain editable note and tempo data, not recorded instrument
+  audio. Use the paired WAV export to hear the app's piano-like sound in a DAW
+  without loading a virtual instrument.
 - The displayed harmony estimate combines duration-weighted melody notes and
   the chord tones actually selected for enabled measures. Close alternatives
   are shown because a melody and its accompaniment can support multiple

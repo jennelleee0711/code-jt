@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -34,6 +35,7 @@ from analyzer import (
     estimate_key_mode_with_selected_chords,
     recommend_progression,
     write_playback_wav,
+    write_selected_chords_musicxml,
     write_selected_chords_midi,
 )
 
@@ -85,6 +87,9 @@ class AudioPreparationWorker(QThread):
         add_chords,
         enabled_measures,
         chord_patterns,
+        metronome_events,
+        tempo_scale,
+        include_click,
     ):
         super().__init__()
         self.file_path = file_path
@@ -95,6 +100,9 @@ class AudioPreparationWorker(QThread):
         self.add_chords = add_chords
         self.enabled_measures = enabled_measures
         self.chord_patterns = chord_patterns
+        self.metronome_events = metronome_events
+        self.tempo_scale = tempo_scale
+        self.include_click = include_click
         self.output_path = None
         self.error = None
 
@@ -114,6 +122,9 @@ class AudioPreparationWorker(QThread):
                 include_chords=self.add_chords,
                 enabled_measures=self.enabled_measures,
                 chord_patterns=self.chord_patterns,
+                tempo_scale=self.tempo_scale,
+                metronome_events=self.metronome_events,
+                include_click=self.include_click,
             )
             if self.isInterruptionRequested():
                 self.remove_temporary_file(temporary_path)
@@ -147,7 +158,12 @@ class MidiAnalyzerWindow(QMainWindow):
         self.playback_active = False
         self.playback_started_at = None
         self.playback_duration = 0.0
+        self.source_playback_duration = 0.0
         self.playback_events = []
+        self.metronome_events = []
+        self.base_tempo = 120.0
+        self.playback_tempo = 120
+        self.playback_click_enabled = False
         self.audio_render_worker = None
         self.audio_render_generation = 0
         self.audio_render_pending = False
@@ -206,6 +222,22 @@ class MidiAnalyzerWindow(QMainWindow):
         toolbar.addWidget(self.stop_button)
         layout.addLayout(toolbar)
 
+        playback_options = QHBoxLayout()
+        playback_options.addWidget(QLabel("Playback tempo:"))
+        self.tempo_spin = QSpinBox()
+        self.tempo_spin.setRange(20, 300)
+        self.tempo_spin.setValue(120)
+        self.tempo_spin.setSuffix(" BPM")
+        self.tempo_spin.setEnabled(False)
+        self.tempo_spin.valueChanged.connect(self._set_playback_tempo)
+        playback_options.addWidget(self.tempo_spin)
+        self.metronome_checkbox = QCheckBox("Metronome click")
+        self.metronome_checkbox.toggled.connect(self._set_metronome_enabled)
+        self.metronome_checkbox.setEnabled(False)
+        playback_options.addWidget(self.metronome_checkbox)
+        playback_options.addStretch(1)
+        layout.addLayout(playback_options)
+
         self.status = QLabel("Choose a .mid or .midi file to begin.")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -244,14 +276,25 @@ class MidiAnalyzerWindow(QMainWindow):
         self.theory_advice.setWordWrap(True)
         suggestion_layout.addWidget(self.theory_advice)
         export_controls = QHBoxLayout()
-        export_controls.addWidget(QLabel("Export MIDI:"))
+        export_controls.addWidget(QLabel("Export as:"))
         self.export_mode = QComboBox()
-        self.export_mode.addItem("Melody + selected chords", True)
-        self.export_mode.addItem("Selected chords only", False)
+        self.export_mode.addItem(
+            "MIDI — melody + selected chords", "midi_with_melody"
+        )
+        self.export_mode.addItem("MIDI — selected chords only", "midi_chords_only")
+        self.export_mode.addItem(
+            "MIDI + WAV — melody + selected chords", "both_with_melody"
+        )
+        self.export_mode.addItem(
+            "MIDI + WAV — selected chords only", "both_chords_only"
+        )
+        self.export_mode.addItem(
+            "Music sheet — melody + selected chords (MusicXML)", "musicxml"
+        )
         export_controls.addWidget(self.export_mode)
-        self.export_button = QPushButton("Save MIDI...")
+        self.export_button = QPushButton("Save...")
         self.export_button.setEnabled(False)
-        self.export_button.clicked.connect(self._export_midi)
+        self.export_button.clicked.connect(self._export_output)
         export_controls.addWidget(self.export_button)
         suggestion_layout.addLayout(export_controls)
         (
@@ -365,7 +408,12 @@ class MidiAnalyzerWindow(QMainWindow):
         self.chord_patterns = {}
         self.key_info = None
         self.playback_duration = 0.0
+        self.source_playback_duration = 0.0
         self.playback_events = []
+        self.metronome_events = []
+        self.tempo_spin.setEnabled(False)
+        self.metronome_checkbox.setEnabled(False)
+        self.metronome_checkbox.setChecked(False)
         self.file_label.setText(Path(path).name)
         self.analyze_button.setEnabled(True)
         self.play_button.setEnabled(False)
@@ -444,7 +492,19 @@ class MidiAnalyzerWindow(QMainWindow):
             for item in self.suggestion_items
         }
         self.playback_duration = result["playback_duration"]
+        self.source_playback_duration = result["playback_duration"]
         self.playback_events = result["playback_events"]
+        self.metronome_events = result["metronome_events"]
+        self.base_tempo = result["base_tempo"]
+        self.tempo_spin.blockSignals(True)
+        self.tempo_spin.setValue(round(self.base_tempo))
+        self.tempo_spin.blockSignals(False)
+        self.playback_tempo = self.tempo_spin.value()
+        self.playback_duration = (
+            self.source_playback_duration / self._tempo_scale()
+        )
+        self.tempo_spin.setEnabled(True)
+        self.metronome_checkbox.setEnabled(True)
         self.analysis_overview = self.overview.toPlainText()
         self._show_suggestion_page(0)
         self._show_chord_page(0)
@@ -579,6 +639,24 @@ class MidiAnalyzerWindow(QMainWindow):
             self.stop_playback()
         self._schedule_audio_render()
 
+    def _tempo_scale(self):
+        return self.playback_tempo / self.base_tempo
+
+    def _set_playback_tempo(self, tempo_bpm):
+        self.playback_tempo = tempo_bpm
+        if self.playback_active:
+            self.stop_playback()
+        self.playback_duration = (
+            self.source_playback_duration / self._tempo_scale()
+        )
+        self._schedule_audio_render()
+
+    def _set_metronome_enabled(self, enabled):
+        self.playback_click_enabled = enabled
+        if self.playback_active:
+            self.stop_playback()
+        self._schedule_audio_render()
+
     def _use_theory_pick(self):
         if not self.suggestion_items or self.key_info is None:
             return
@@ -627,50 +705,134 @@ class MidiAnalyzerWindow(QMainWindow):
             f"{self.analysis_overview}"
         )
 
-    def _export_midi(self):
+    def _export_output(self):
         if not self.file_path or not self.suggestion_items:
             return
-        export_suffix = (
-            "_with_chords" if self.export_mode.currentData() else "_chords_only"
+        export_format = self.export_mode.currentData()
+        is_musicxml = export_format == "musicxml"
+        is_pair = export_format.startswith("both_")
+        include_melody = export_format.endswith("with_melody")
+        export_suffix = {
+            "midi_with_melody": "_with_chords",
+            "midi_chords_only": "_chords_only",
+            "both_with_melody": "_with_chords",
+            "both_chords_only": "_chords_only",
+            "musicxml": "_sheet",
+        }[export_format]
+        extension = ".musicxml" if is_musicxml else ".mid"
+        file_filter = (
+            "MusicXML files (*.musicxml *.xml)"
+            if is_musicxml
+            else "MIDI files (*.mid *.midi)"
         )
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "Export MIDI",
+            (
+                "Export music sheet"
+                if is_musicxml
+                else "Export MIDI + WAV" if is_pair else "Export MIDI"
+            ),
             str(Path(self.file_path).with_name(
-                f"{Path(self.file_path).stem}{export_suffix}.mid"
+                f"{Path(self.file_path).stem}{export_suffix}{extension}"
             )),
-            "MIDI files (*.mid *.midi)",
+            file_filter,
         )
         if not path:
             return
-        if Path(path).suffix.lower() not in (".mid", ".midi"):
-            path += ".mid"
+        accepted_extensions = (
+            (".musicxml", ".xml") if is_musicxml else (".mid", ".midi")
+        )
+        if is_pair and Path(path).suffix.lower() == ".wav":
+            path = str(Path(path).with_suffix(".mid"))
+        if Path(path).suffix.lower() not in accepted_extensions:
+            path += extension
         selected_options = {
             item["measure"]: self.selected_chords.get(item["measure"], 0)
             for item in self.suggestion_items
         }
-        try:
-            write_selected_chords_midi(
-                self.file_path,
-                self.suggestion_items,
-                selected_options,
-                dict(self.chord_enabled),
-                dict(self.chord_patterns),
-                path,
-                include_melody=bool(self.export_mode.currentData()),
+        tempo_scale = self._tempo_scale()
+        include_click = self.metronome_checkbox.isChecked()
+        exported_paths = []
+        wav_path = str(Path(path).with_suffix(".wav")) if is_pair else None
+        if wav_path and Path(wav_path).exists():
+            overwrite = QMessageBox.question(
+                self,
+                "Replace existing WAV?",
+                f"This file already exists:\n{wav_path}\n\nReplace it?",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
+            if overwrite != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            if is_musicxml:
+                write_selected_chords_musicxml(
+                    self.file_path,
+                    self.suggestion_items,
+                    selected_options,
+                    dict(self.chord_enabled),
+                    dict(self.chord_patterns),
+                    path,
+                    tempo_scale=tempo_scale,
+                )
+            else:
+                write_selected_chords_midi(
+                    self.file_path,
+                    self.suggestion_items,
+                    selected_options,
+                    dict(self.chord_enabled),
+                    dict(self.chord_patterns),
+                    path,
+                    include_melody=include_melody,
+                    tempo_scale=tempo_scale,
+                    metronome_events=self.metronome_events,
+                    include_click=include_click,
+                )
+                exported_paths.append(path)
+                if is_pair:
+                    write_playback_wav(
+                        self.playback_events if include_melody else [],
+                        self.suggestion_items,
+                        selected_options,
+                        wav_path,
+                        include_chords=True,
+                        enabled_measures=dict(self.chord_enabled),
+                        chord_patterns=dict(self.chord_patterns),
+                        sample_rate=44100,
+                        tempo_scale=tempo_scale,
+                        metronome_events=self.metronome_events,
+                        include_click=include_click,
+                    )
+                    exported_paths.append(wav_path)
         except Exception as error:
-            LOGGER.exception("MIDI export failed for %s", self.file_path)
-            self.status.setText("MIDI export failed. See midi_analyzer.log.")
+            LOGGER.exception("Score export failed for %s", self.file_path)
+            self.status.setText("Export failed. See midi_analyzer.log.")
+            partial_files = (
+                "\n\nAlready exported:\n" + "\n".join(exported_paths)
+                if exported_paths
+                else ""
+            )
             QMessageBox.critical(
                 self,
-                "MIDI export error",
-                f"Could not export this MIDI file.\n\n{error}\n\n"
+                "Export error",
+                f"Could not export this file.\n\n{error}\n\n"
+                f"{partial_files}"
                 f"Details were written to:\n{LOG_PATH}",
             )
             return
-        self.status.setText(f"MIDI exported to {path}")
-        QMessageBox.information(self, "MIDI exported", f"Saved MIDI file:\n{path}")
+        file_type = (
+            "Music sheet"
+            if is_musicxml
+            else "MIDI and WAV" if is_pair else "MIDI"
+        )
+        result_paths = [path] if is_musicxml else exported_paths
+        self.status.setText(f"{file_type} exported.")
+        QMessageBox.information(
+            self,
+            f"{file_type} exported",
+            "Saved file(s):\n" + "\n".join(result_paths),
+        )
 
     def _update_theory_advice(self):
         if not self.suggestion_items or self.key_info is None:
@@ -812,6 +974,9 @@ class MidiAnalyzerWindow(QMainWindow):
             self.playback_has_chords,
             dict(self.chord_enabled),
             dict(self.chord_patterns),
+            self.metronome_events,
+            self._tempo_scale(),
+            self.playback_click_enabled,
         )
         worker.finished.connect(
             lambda current_worker=worker: self._audio_render_finished(
@@ -903,9 +1068,10 @@ class MidiAnalyzerWindow(QMainWindow):
         self.stop_button.setEnabled(True)
         self.status.setText(
             f"Playing melody with selected piano chords through "
-            f"{self.playback_output_device}."
+            f"{self.playback_output_device} at {self.playback_tempo} BPM."
             if self.playback_has_chords
-            else f"Playing melody through {self.playback_output_device}."
+            else f"Playing melody through {self.playback_output_device} "
+            f"at {self.playback_tempo} BPM."
         )
         self._update_playback_position()
         self.playback_timer.start()
@@ -953,7 +1119,9 @@ class MidiAnalyzerWindow(QMainWindow):
             (
                 item
                 for item in self.suggestion_items
-                if item["start_seconds"] <= elapsed < item["end_seconds"]
+                if item["start_seconds"]
+                <= elapsed * self._tempo_scale()
+                < item["end_seconds"]
             ),
             None,
         )
@@ -1022,6 +1190,7 @@ class MidiAnalyzerWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             self.worker.requestInterruption()
             self.worker.wait()
+
         event.accept()
 
 

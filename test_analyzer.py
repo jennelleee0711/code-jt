@@ -25,6 +25,7 @@ from analyzer import (
     recommend_progression,
     write_accompaniment_midi,
     write_playback_wav,
+    write_selected_chords_musicxml,
     write_selected_chords_midi,
 )
 
@@ -352,6 +353,128 @@ class AnalyzeMidiTests(unittest.TestCase):
         )
         self.assertEqual(float(chord_event.duration.quarterLength), 2.0)
 
+    def test_midi_export_includes_selected_tempo_and_metronome_click(self):
+        melody = stream.Part()
+        melody.append(note.Note("C5", quarterLength=4))
+        melody.insert(0, meter.TimeSignature("4/4"))
+        melody.insert(0, tempo.MetronomeMark(number=120))
+        score = stream.Score([melody])
+        suggestions = [{
+            "measure": 1,
+            "start_quarter": 0.0,
+            "end_quarter": 4.0,
+            "start_seconds": 0.0,
+            "end_seconds": 2.0,
+            "options": [{"notes": ("C", "E", "G"), "fit": 0.9}],
+        }]
+        click_events = [
+            {"start_quarter": quarter, "duration_quarters": 0.1}
+            for quarter in range(4)
+        ]
+
+        with tempfile.TemporaryDirectory() as folder:
+            source_path = os.path.join(folder, "melody.mid")
+            output_path = os.path.join(folder, "with_click.mid")
+            score.write("midi", fp=source_path)
+            write_selected_chords_midi(
+                source_path,
+                suggestions,
+                {1: 0},
+                {1: True},
+                {1: "Sustain whole measure"},
+                output_path,
+                tempo_scale=1.5,
+                metronome_events=click_events,
+                include_click=True,
+            )
+            exported = converter.parse(output_path)
+            flattened = exported.flatten()
+
+        self.assertEqual(len(exported.parts), 3)
+        self.assertTrue(
+            any(
+                isinstance(event, tempo.MetronomeMark)
+                and abs(event.getQuarterBPM() - 180) < 0.01
+                for event in flattened
+            )
+        )
+        self.assertTrue(
+            any(
+                isinstance(event, note.Unpitched)
+                for event in flattened.notes
+            )
+        )
+
+    def test_chord_hits_follow_tempo_changes_within_a_measure(self):
+        melody = stream.Part()
+        melody.append(note.Note("C4", quarterLength=8))
+        melody.insert(0, meter.TimeSignature("4/4"))
+        melody.insert(0, tempo.MetronomeMark(number=120))
+        melody.insert(2, tempo.MetronomeMark(number=60))
+        score = stream.Score([melody])
+
+        with tempfile.TemporaryDirectory() as folder:
+            midi_path = os.path.join(folder, "tempo_change.mid")
+            score.write("midi", fp=midi_path)
+            result = analyze_midi(midi_path)
+
+        events = _build_chord_playback_events(
+            result["chord_suggestions"],
+            {1: 0},
+            chord_patterns={1: "Two evenly spaced hits"},
+        )
+        self.assertEqual(
+            [
+                (event["start_seconds"], event["duration_seconds"])
+                for event in events
+                if event["measure"] == 1
+            ],
+            [(0.0, 0.5), (1.0, 1.0)],
+        )
+
+    def test_exports_musicxml_with_melody_and_selected_chords(self):
+        melody = stream.Part()
+        melody.append(note.Note("C5", quarterLength=4))
+        melody.insert(0, meter.TimeSignature("4/4"))
+        melody.insert(0, tempo.MetronomeMark(number=96))
+        score = stream.Score([melody])
+        suggestions = [{
+            "measure": 1,
+            "start_quarter": 0.0,
+            "end_quarter": 4.0,
+            "start_seconds": 0.0,
+            "end_seconds": 2.5,
+            "options": [{"notes": ("C", "E", "G"), "fit": 0.9}],
+        }]
+
+        with tempfile.TemporaryDirectory() as folder:
+            source_path = os.path.join(folder, "melody.mid")
+            output_path = os.path.join(folder, "score.musicxml")
+            score.write("midi", fp=source_path)
+            write_selected_chords_musicxml(
+                source_path,
+                suggestions,
+                {1: 0},
+                {1: True},
+                {1: "Opening half only"},
+                output_path,
+            )
+            exported = converter.parse(output_path)
+            flattened = exported.flatten()
+
+        self.assertEqual(len(exported.parts), 2)
+        self.assertTrue(
+            any(
+                isinstance(event, note.Note) and event.pitch.nameWithOctave == "C5"
+                for event in flattened.notes
+            )
+        )
+        chord_event = next(
+            event for event in flattened.notes if isinstance(event, chord.Chord)
+        )
+        self.assertEqual(float(chord_event.duration.quarterLength), 2.0)
+        self.assertEqual(float(chord_event.offset), 0.0)
+
     def test_estimates_key_from_melody_and_enabled_selected_chord_tones(self):
         melody_events = [
             {
@@ -432,6 +555,49 @@ class AnalyzeMidiTests(unittest.TestCase):
         for expected_frequency in (130.81, 164.81, 196.00, 261.63):
             nearby = np.abs(frequencies - expected_frequency) < 3
             self.assertGreater(float(spectrum[nearby].max()), 10000)
+
+    def test_scales_playback_tempo_and_can_render_a_metronome_click(self):
+        playback_events = [{
+            "start_seconds": 0.0,
+            "duration_seconds": 1.0,
+            "midi_notes": [60],
+        }]
+        click_events = [{
+            "start_seconds": 0.0,
+            "duration_seconds": 0.05,
+            "midi_notes": [],
+            "is_click": True,
+        }]
+
+        with tempfile.TemporaryDirectory() as folder:
+            faster_path = os.path.join(folder, "faster.wav")
+            click_path = os.path.join(folder, "click.wav")
+            write_playback_wav(
+                playback_events,
+                [],
+                {},
+                faster_path,
+                sample_rate=8000,
+                tempo_scale=2.0,
+            )
+            write_playback_wav(
+                [],
+                [],
+                {},
+                click_path,
+                sample_rate=8000,
+                metronome_events=click_events,
+                include_click=True,
+            )
+            with wave.open(faster_path, "rb") as wav_file:
+                self.assertEqual(wav_file.getnframes(), 4000)
+            with wave.open(click_path, "rb") as wav_file:
+                self.assertGreater(wav_file.getnframes(), 0)
+                click_samples = np.frombuffer(
+                    wav_file.readframes(wav_file.getnframes()), dtype="<i2"
+                )
+
+        self.assertGreater(int(np.abs(click_samples).max()), 0)
 
     def test_chord_placement_can_be_disabled_or_changed_per_measure(self):
         suggestions = [

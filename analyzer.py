@@ -213,6 +213,10 @@ def _suggest_chords(spans, key, measure_length, tempo_boundaries):
                 "end_quarter": end,
                 "start_seconds": _seconds_at(start, tempo_boundaries),
                 "end_seconds": _seconds_at(end, tempo_boundaries),
+                "timing_seconds": tuple(
+                    _seconds_at(start + measure_length * fraction, tempo_boundaries)
+                    for fraction in (0.0, 0.25, 0.5, 0.75, 1.0)
+                ),
                 "options": candidates[:3],
             }
         )
@@ -417,8 +421,13 @@ def write_playback_wav(
     enabled_measures=None,
     chord_patterns=None,
     sample_rate=22050,
+    tempo_scale=1.0,
+    metronome_events=(),
+    include_click=False,
 ):
     """Render MIDI notes and optional chord choices to audible piano-like audio."""
+    if not np.isfinite(tempo_scale) or tempo_scale <= 0:
+        raise ValueError("Playback tempo scale must be a positive finite number.")
     events = list(playback_events)
     if include_chords:
         events.extend(
@@ -429,10 +438,12 @@ def write_playback_wav(
                 chord_patterns,
             )
         )
+    if include_click:
+        events.extend(metronome_events)
 
     duration = max(
         (
-            event["start_seconds"] + event["duration_seconds"]
+            (event["start_seconds"] + event["duration_seconds"]) / tempo_scale
             for event in events
         ),
         default=0.0,
@@ -446,8 +457,8 @@ def write_playback_wav(
     harmonic_weights = (1.0, 0.32, 0.16, 0.08)
     harmonic_total = sum(harmonic_weights)
     for event in events:
-        event_start = max(0.0, float(event["start_seconds"]))
-        event_duration = float(event["duration_seconds"])
+        event_start = max(0.0, float(event["start_seconds"]) / tempo_scale)
+        event_duration = float(event["duration_seconds"]) / tempo_scale
         if event_duration <= 0:
             continue
         start_sample = int(round(event_start * sample_rate))
@@ -471,16 +482,21 @@ def write_playback_wav(
         )
         envelope = attack * decay * release
 
-        for midi_number in event["midi_notes"]:
-            frequency = 440.0 * 2.0 ** ((int(midi_number) - 69) / 12.0)
-            tone = np.zeros(sample_count, dtype=np.float32)
-            for harmonic, weight in enumerate(harmonic_weights, start=1):
-                tone += weight * np.sin(
-                    2.0 * np.pi * frequency * harmonic * times
+        if event.get("is_click"):
+            tone = np.sin(2.0 * np.pi * 1800.0 * times)
+            tone *= np.exp(-times * 70.0)
+            audio[start_sample:end_sample] += tone * envelope * 0.24
+        else:
+            for midi_number in event["midi_notes"]:
+                frequency = 440.0 * 2.0 ** ((int(midi_number) - 69) / 12.0)
+                tone = np.zeros(sample_count, dtype=np.float32)
+                for harmonic, weight in enumerate(harmonic_weights, start=1):
+                    tone += weight * np.sin(
+                        2.0 * np.pi * frequency * harmonic * times
+                    )
+                audio[start_sample:end_sample] += (
+                    tone * envelope * (0.16 / harmonic_total)
                 )
-            audio[start_sample:end_sample] += (
-                tone * envelope * (0.16 / harmonic_total)
-            )
 
     peak = float(np.max(np.abs(audio)))
     if peak == 0:
@@ -525,59 +541,53 @@ def _build_chord_playback_events(
         start_quarter = float(item.get("start_quarter", 0.0))
         end_quarter = float(item.get("end_quarter", start_quarter))
         quarter_duration = end_quarter - start_quarter
-        start = float(item.get("start_seconds", start_quarter * 0.5))
-        duration = float(
-            item.get(
-                "end_seconds",
-                start + quarter_duration * 0.5,
+        if quarter_duration <= 0:
+            start_seconds = float(item.get("start_seconds", start_quarter * 0.5))
+            end_seconds = float(
+                item.get("end_seconds", start_seconds + quarter_duration * 0.5)
             )
-        ) - start
-        if duration <= 0:
+            quarter_duration = max(0.0, end_seconds - start_seconds) * 2.0
+        timing_seconds = item.get("timing_seconds")
+        if timing_seconds is None:
+            start = float(item.get("start_seconds", start_quarter * 0.5))
+            end = float(
+                item.get(
+                    "end_seconds",
+                    start + quarter_duration * 0.5,
+                )
+            )
+            timing_seconds = tuple(
+                start + (end - start) * fraction
+                for fraction in (0.0, 0.25, 0.5, 0.75, 1.0)
+            )
+        if quarter_duration <= 0:
             continue
         pattern = chord_patterns.get(measure, "Sustain whole measure")
         if pattern == "Two evenly spaced hits":
-            placements = (
-                (
-                    start,
-                    duration * 0.25,
-                    start_quarter,
-                    quarter_duration * 0.25,
-                ),
-                (
-                    start + duration * 0.5,
-                    duration * 0.25,
-                    start_quarter + quarter_duration * 0.5,
-                    quarter_duration * 0.25,
-                ),
-            )
+            placements = ((0, 1), (2, 3))
         elif pattern == "Short opening hit":
-            placements = ((
-                start,
-                duration * 0.25,
-                start_quarter,
-                quarter_duration * 0.25,
-            ),)
+            placements = ((0, 1),)
         elif pattern == "Opening half only":
-            placements = ((
-                start,
-                duration * 0.5,
-                start_quarter,
-                quarter_duration * 0.5,
-            ),)
+            placements = ((0, 2),)
         else:
-            placements = ((
-                start,
-                duration,
-                start_quarter,
-                quarter_duration,
-            ),)
+            placements = ((0, 4),)
 
-        for event_start, event_duration, start_quarter, duration_quarters in placements:
+        for start_index, end_index in placements:
+            start_fraction = start_index / 4
+            end_fraction = end_index / 4
+            event_start = float(timing_seconds[start_index])
+            event_end = float(timing_seconds[end_index])
+            duration_quarters = quarter_duration * (
+                end_fraction - start_fraction
+            )
+            if event_end <= event_start:
+                continue
             events.append(
                 {
                     "start_seconds": event_start,
-                    "duration_seconds": event_duration,
-                    "start_quarter": start_quarter,
+                    "duration_seconds": event_end - event_start,
+                    "start_quarter": start_quarter
+                    + quarter_duration * start_fraction,
                     "duration_quarters": duration_quarters,
                     "midi_notes": midi_notes,
                     "measure": measure,
@@ -624,18 +634,23 @@ def write_selected_chords_midi(
     chord_patterns,
     output_path,
     include_melody=True,
+    tempo_scale=1.0,
+    metronome_events=(),
+    include_click=False,
 ):
     """Export the chosen chord rhythm with or without the source melody."""
+    if not np.isfinite(tempo_scale) or tempo_scale <= 0:
+        raise ValueError("Export tempo scale must be a positive finite number.")
     chord_events = _build_chord_playback_events(
         suggestions,
         selected_options,
         enabled_measures,
         chord_patterns,
     )
-    if not chord_events:
+    if not chord_events and not include_melody and not include_click:
         raise ValueError("Enable at least one measure with a suggested chord.")
 
-    if include_melody:
+    if include_melody and tempo_scale == 1.0 and not include_click:
         with open(file_path, "rb") as midi_file:
             midi_data = midi_file.read()
         fast_output = _append_piano_track(
@@ -663,21 +678,81 @@ def write_selected_chords_midi(
                     copy.deepcopy(element),
                 )
 
+    _scale_score_tempo(score, tempo_scale)
     chord_track = stream.Part()
     chord_track.insert(0, instrument.Piano())
-    for event in _build_chord_playback_events(
-        suggestions,
-        selected_options,
-        enabled_measures,
-        chord_patterns,
-    ):
+    for event in chord_events:
         chord_event = chord.Chord(event["midi_notes"])
         chord_event.duration.quarterLength = event["duration_quarters"]
         chord_track.insert(event["start_quarter"], chord_event)
 
     score.insert(0, chord_track)
+    if include_click:
+        click_track = _make_metronome_track(metronome_events)
+        if click_track is not None:
+            score.insert(0, click_track)
     score.makeMeasures(inPlace=True)
     score.write("midi", fp=output_path)
+
+
+def _scale_score_tempo(score, tempo_scale):
+    if tempo_scale == 1.0:
+        return
+    for mark in score.recurse().getElementsByClass(tempo.MetronomeMark):
+        quarter_bpm = mark.getQuarterBPM()
+        if quarter_bpm:
+            mark.number = quarter_bpm * tempo_scale
+            mark.referent = note.Note(quarterLength=1).duration
+
+
+def _make_metronome_track(metronome_events):
+    metronome_events = [
+        event for event in metronome_events
+        if "start_quarter" in event and event.get("duration_quarters", 0) > 0
+    ]
+    if not metronome_events:
+        return None
+
+    click_track = stream.Part()
+    click_track.insert(0, instrument.Woodblock())
+    for event in metronome_events:
+        click = note.Note(76, quarterLength=event["duration_quarters"])
+        click_track.insert(event["start_quarter"], click)
+    return click_track
+
+
+def write_selected_chords_musicxml(
+    file_path,
+    suggestions,
+    selected_options,
+    enabled_measures,
+    chord_patterns,
+    output_path,
+    tempo_scale=1.0,
+):
+    """Export the source melody and selected chord accompaniment as a score."""
+    if not np.isfinite(tempo_scale) or tempo_scale <= 0:
+        raise ValueError("Export tempo scale must be a positive finite number.")
+    chord_events = _build_chord_playback_events(
+        suggestions,
+        selected_options,
+        enabled_measures,
+        chord_patterns,
+    )
+    if not chord_events:
+        raise ValueError("Enable at least one measure with a suggested chord.")
+
+    score = converter.parse(file_path)
+    _scale_score_tempo(score, tempo_scale)
+    chord_track = stream.Part()
+    chord_track.insert(0, instrument.Piano())
+    for event in chord_events:
+        chord_event = chord.Chord(event["midi_notes"])
+        chord_event.duration.quarterLength = event["duration_quarters"]
+        chord_track.insert(event["start_quarter"], chord_event)
+
+    score.insert(0, chord_track)
+    score.write("musicxml", fp=output_path)
 
 
 def _write_accompaniment_with_music21(
@@ -856,6 +931,30 @@ def analyze_midi(file_path, progress_callback=None):
     playback_duration = _seconds_at(
         max(end for _, end, _ in spans), boundaries
     )
+    final_quarter = max(end for _, end, _ in spans)
+    metronome_events = []
+    for quarter in range(int(np.ceil(final_quarter))):
+        click_start = _seconds_at(quarter, boundaries)
+        click_duration = min(0.05, playback_duration - click_start)
+        if click_duration > 0:
+            metronome_events.append(
+                {
+                    "start_seconds": click_start,
+                    "duration_seconds": click_duration,
+                    "start_quarter": quarter,
+                    "duration_quarters": 0.1,
+                    "midi_notes": [],
+                    "is_click": True,
+                }
+            )
+    base_tempo = next(
+        (
+            float(mark.getQuarterBPM())
+            for _, _, mark in boundaries
+            if mark is not None and mark.getQuarterBPM()
+        ),
+        120.0,
+    )
     playback_events = [
         {
             "start_seconds": _seconds_at(start, boundaries),
@@ -882,6 +981,8 @@ def analyze_midi(file_path, progress_callback=None):
         "chord_suggestions": chord_suggestions,
         "playback_duration": playback_duration,
         "playback_events": playback_events,
+        "metronome_events": metronome_events,
+        "base_tempo": base_tempo,
         "notes": pitch_summary,
         "pitch_classes": [
             PITCH_CLASS_NAMES[index]
